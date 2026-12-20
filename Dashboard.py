@@ -308,8 +308,253 @@ def load_macro_data():
         st.error(f"매크로 데이터 가공 에러: {e}")
         return pd.DataFrame(), pd.Series()
 
+# ==========================================
+# 2.5. 공식 공공 매크로 API 헬퍼 (NY Fed, US Treasury, OECD, BLS, optional FRED API v1)
+# ==========================================
+def _normalize_macro_series(series):
+    if series is None or series.empty:
+        return pd.Series(dtype=float)
+    s = pd.to_numeric(series, errors='coerce').dropna()
+    if s.empty:
+        return pd.Series(dtype=float)
+    idx = pd.to_datetime(s.index, errors='coerce')
+    if getattr(idx, 'tz', None) is not None:
+        idx = idx.tz_localize(None)
+    s.index = idx.normalize()
+    s = s[~s.index.isna()]
+    s = s[~s.index.duplicated(keep='last')].sort_index()
+    return s
+
+def fetch_fred_api_series(series_id, start_date=None, end_date=None):
+    import os
+    api_key = os.environ.get("FRED_API_KEY")
+    if not api_key:
+        try:
+            api_key = st.secrets.get("FRED_API_KEY")
+        except Exception:
+            api_key = None
+    if not api_key:
+        return pd.Series(dtype=float)
+
+    params = {
+        "series_id": series_id,
+        "api_key": api_key,
+        "file_type": "json"
+    }
+    if start_date is not None:
+        params["observation_start"] = pd.Timestamp(start_date).strftime("%Y-%m-%d")
+    if end_date is not None:
+        params["observation_end"] = pd.Timestamp(end_date).strftime("%Y-%m-%d")
+
+    try:
+        res = requests.get("https://api.stlouisfed.org/fred/series/observations", params=params, timeout=15)
+        if res.status_code != 200:
+            return pd.Series(dtype=float)
+        obs = res.json().get("observations", [])
+        if not obs:
+            return pd.Series(dtype=float)
+        df = pd.DataFrame(obs)
+        s = pd.Series(
+            pd.to_numeric(df["value"].replace(".", np.nan), errors="coerce").values,
+            index=pd.to_datetime(df["date"], errors="coerce"),
+            name=series_id
+        )
+        return _normalize_macro_series(s)
+    except Exception:
+        return pd.Series(dtype=float)
+
+@st.cache_data(ttl=21600)
+def fetch_treasury_yield_curve(curve_type="daily_treasury_yield_curve"):
+    import io
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    df = pd.DataFrame()
+    try:
+        url = (
+            f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+            f"daily-treasury-rates.csv/all/all?type={curve_type}&field_tdr_date_value=all&page&_format=csv"
+        )
+        res = requests.get(url, headers=headers, timeout=20)
+        if res.status_code == 200 and res.text.strip():
+            df = pd.read_csv(io.StringIO(res.text))
+    except Exception:
+        df = pd.DataFrame()
+
+    if df.empty or "Date" not in [c.strip() for c in df.columns]:
+        current_year = datetime.datetime.now().year
+        frames = []
+        for year in range(current_year - 10, current_year + 1):
+            try:
+                y_url = (
+                    f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/"
+                    f"daily-treasury-rates.csv/{year}/all?type={curve_type}&field_tdr_date_value={year}&page&_format=csv"
+                )
+                r = requests.get(y_url, headers=headers, timeout=15)
+                if r.status_code == 200 and r.text.strip():
+                    y_df = pd.read_csv(io.StringIO(r.text))
+                    if not y_df.empty:
+                        frames.append(y_df)
+            except Exception:
+                continue
+        if frames:
+            df = pd.concat(frames, ignore_index=True)
+
+    if df.empty:
+        return pd.DataFrame()
+
+    df.columns = [c.strip() for c in df.columns]
+    if "Date" not in df.columns:
+        return pd.DataFrame()
+
+    df["Date"] = pd.to_datetime(df["Date"], format="mixed", errors="coerce")
+    df = df.dropna(subset=["Date"]).set_index("Date")
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_localize(None)
+    df.index = df.index.normalize()
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    for col in df.columns:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+def fetch_nyfed_effr(start_date, end_date):
+    try:
+        s_str = pd.Timestamp(start_date).strftime("%Y-%m-%d")
+        e_str = pd.Timestamp(end_date).strftime("%Y-%m-%d")
+        url = f"https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json?startDate={s_str}&endDate={e_str}"
+        res = requests.get(url, timeout=15)
+        if res.status_code != 200:
+            return pd.Series(dtype=float)
+        rows = res.json().get("refRates", [])
+        if not rows:
+            return pd.Series(dtype=float)
+        df = pd.DataFrame(rows)
+        s = pd.Series(
+            pd.to_numeric(df["percentRate"], errors="coerce").values,
+            index=pd.to_datetime(df["effectiveDate"], errors="coerce"),
+            name="US_Base_Rate"
+        )
+        return _normalize_macro_series(s)
+    except Exception:
+        return pd.Series(dtype=float)
+
+def fetch_oecd_us_gdp(start_date, end_date):
+    import io
+    end_ts = pd.Timestamp(end_date).normalize()
+    start_year = pd.Timestamp(start_date).year
+    end_year = end_ts.year
+    q_month = {"Q1": "01-01", "Q2": "04-01", "Q3": "07-01", "Q4": "10-01"}
+
+    def parse_q_period(val):
+        text = str(val).strip()
+        if "-" in text:
+            yr, q = text.split("-", 1)
+            if q in q_month:
+                return pd.to_datetime(f"{yr}-{q_month[q]}", errors="coerce")
+        return pd.NaT
+
+    us_real_gdp = pd.Series(dtype=float)
+    us_potential_gdp = pd.Series(dtype=float)
+
+    try:
+        url_q = (
+            f"https://sdmx.oecd.org/public/rest/data/OECD.ECO.MAD,DSD_EO@DF_EO/"
+            f"USA.GDPV.Q?startPeriod={start_year}-Q1&endPeriod={end_year}-Q4&format=csvfile"
+        )
+        res_q = requests.get(url_q, timeout=20)
+        if res_q.status_code == 200 and res_q.text.strip():
+            df_q = pd.read_csv(io.StringIO(res_q.text))
+            if {"TIME_PERIOD", "OBS_VALUE"}.issubset(df_q.columns):
+                idx = df_q["TIME_PERIOD"].apply(parse_q_period)
+                s_q = pd.Series(pd.to_numeric(df_q["OBS_VALUE"], errors="coerce").values, index=idx, name="US_Real_GDP")
+                s_q = _normalize_macro_series(s_q)
+                us_real_gdp = s_q[s_q.index <= end_ts]
+    except Exception:
+        us_real_gdp = pd.Series(dtype=float)
+
+    if not us_real_gdp.empty:
+        try:
+            url_pot = (
+                f"https://sdmx.oecd.org/public/rest/data/OECD.ECO.MAD,DSD_EO@DF_EO/"
+                f"USA.GDPVTR.A?startPeriod={start_year - 1}&endPeriod={end_year + 1}&format=csvfile"
+            )
+            res_pot = requests.get(url_pot, timeout=20)
+            if res_pot.status_code == 200 and res_pot.text.strip():
+                df_pot = pd.read_csv(io.StringIO(res_pot.text))
+                if {"TIME_PERIOD", "OBS_VALUE"}.issubset(df_pot.columns):
+                    pot_idx = pd.to_datetime(df_pot["TIME_PERIOD"].astype(str).str.strip() + "-05-15", errors="coerce")
+                    s_pot = pd.Series(pd.to_numeric(df_pot["OBS_VALUE"], errors="coerce").values, index=pot_idx, name="US_Potential_GDP")
+                    s_pot = _normalize_macro_series(s_pot)
+                    if not s_pot.empty:
+                        union_idx = s_pot.index.union(us_real_gdp.index).sort_values()
+                        us_potential_gdp = s_pot.reindex(union_idx).interpolate(method="time").ffill().bfill().reindex(us_real_gdp.index)
+                        us_potential_gdp.name = "US_Potential_GDP"
+        except Exception:
+            us_potential_gdp = pd.Series(dtype=float)
+        return us_real_gdp, us_potential_gdp
+
+    # Fallback: Annual GDPV and GDPVTR
+    try:
+        url_a = (
+            f"https://sdmx.oecd.org/public/rest/data/OECD.ECO.MAD,DSD_EO@DF_EO/"
+            f"USA.GDPV+GDPVTR.A?startPeriod={start_year}&endPeriod={end_year}&format=csvfile"
+        )
+        res_a = requests.get(url_a, timeout=20)
+        if res_a.status_code == 200 and res_a.text.strip():
+            df_a = pd.read_csv(io.StringIO(res_a.text))
+            if {"MEASURE", "TIME_PERIOD", "OBS_VALUE"}.issubset(df_a.columns):
+                df_a["OBS_VALUE"] = pd.to_numeric(df_a["OBS_VALUE"], errors="coerce")
+                df_a["DATE"] = pd.to_datetime(df_a["TIME_PERIOD"].astype(str).str.strip() + "-01-01", errors="coerce")
+                piv = df_a.dropna(subset=["DATE"]).pivot_table(index="DATE", columns="MEASURE", values="OBS_VALUE", aggfunc="last").sort_index()
+                piv = piv[piv.index.year <= end_year]
+                if "GDPV" in piv.columns:
+                    us_real_gdp = _normalize_macro_series(piv["GDPV"])
+                if "GDPVTR" in piv.columns:
+                    us_potential_gdp = _normalize_macro_series(piv["GDPVTR"])
+    except Exception:
+        pass
+
+    return us_real_gdp, us_potential_gdp
+
+def fetch_bls_productivity(start_date, end_date):
+    end_year = pd.Timestamp(end_date).year
+    start_year = max(pd.Timestamp(start_date).year, end_year - 9)
+    q_month = {"Q01": "01-01", "Q02": "04-01", "Q03": "07-01", "Q04": "10-01"}
+    try:
+        payload = {
+            "seriesid": ["PRS85006093"],
+            "startyear": str(start_year),
+            "endyear": str(end_year)
+        }
+        res = requests.post("https://api.bls.gov/publicAPI/v1/timeseries/data/", json=payload, timeout=15)
+        if res.status_code != 200:
+            return pd.Series(dtype=float)
+        body = res.json()
+        if body.get("status") != "REQUEST_SUCCEEDED":
+            return pd.Series(dtype=float)
+        series_list = body.get("Results", {}).get("series", [])
+        if not series_list:
+            return pd.Series(dtype=float)
+        rows = series_list[0].get("data", [])
+        dates, vals = [], []
+        for row in rows:
+            period = row.get("period")
+            if period in q_month:
+                dt = pd.to_datetime(f"{row.get('year')}-{q_month[period]}", errors="coerce")
+                val = pd.to_numeric(row.get("value"), errors="coerce")
+                if pd.notna(dt) and pd.notna(val):
+                    dates.append(dt)
+                    vals.append(val)
+        if not dates:
+            return pd.Series(dtype=float)
+        return _normalize_macro_series(pd.Series(vals, index=dates, name="US_Productivity"))
+    except Exception:
+        return pd.Series(dtype=float)
+
 @st.cache_data(ttl=21600)
 def load_inflation_compass_data():
+    end_date = pd.Timestamp.now().normalize()
+    start_date = end_date - pd.Timedelta(days=365*10)
     max_retries = 3
     for attempt in range(max_retries):
         try:
@@ -317,18 +562,41 @@ def load_inflation_compass_data():
             data = {}
             for t in etf_tickers:
                 hist = yf.Ticker(t).history(period="10y")['Close']
-                hist.index = pd.to_datetime(hist.index).tz_localize(None).normalize()
-                data[t] = hist
-                
+                if not hist.empty:
+                    idx = pd.to_datetime(hist.index)
+                    if getattr(idx, 'tz', None) is not None:
+                        idx = idx.tz_localize(None)
+                    hist.index = idx.normalize()
+                    hist = hist[~hist.index.duplicated(keep='last')].sort_index()
+                    data[t] = pd.to_numeric(hist, errors='coerce')
+
             df_etf = pd.DataFrame(data)
-            t5yie = fdr.DataReader('FRED:T5YIE')
-            t5yie.index = pd.to_datetime(t5yie.index).tz_localize(None).normalize()
-            if isinstance(t5yie, pd.DataFrame):
-                t5yie_s = t5yie.iloc[:, 0]
-            else:
-                t5yie_s = t5yie
-                
-            df = df_etf.join(pd.DataFrame({'T5YIE': t5yie_s}), how='inner').ffill().dropna()
+            if df_etf.empty or "SPY" not in df_etf.columns:
+                raise ValueError("ETF 데이터가 비어 있습니다.")
+
+            # 1. Optional Official FRED API v1 (if FRED_API_KEY is configured)
+            t5yie_s = fetch_fred_api_series('T5YIE', start_date, end_date)
+
+            # 2. Primary key-free source: US Treasury Nominal 5Y - Real 5Y
+            if t5yie_s.empty:
+                nom_df = fetch_treasury_yield_curve("daily_treasury_yield_curve")
+                real_df = fetch_treasury_yield_curve("daily_treasury_real_yield_curve")
+                if not nom_df.empty and not real_df.empty:
+                    nom_5y_col = next((c for c in nom_df.columns if c.lower() == "5 yr"), None)
+                    real_5y_col = next((c for c in real_df.columns if c.lower() == "5 yr"), None)
+                    if nom_5y_col and real_5y_col:
+                        be_df = pd.DataFrame({
+                            "Nom5": nom_df[nom_5y_col],
+                            "Real5": real_df[real_5y_col]
+                        }).dropna()
+                        t5yie_s = _normalize_macro_series(be_df["Nom5"] - be_df["Real5"])
+
+            if t5yie_s.empty:
+                raise ValueError("T5YIE(5년 기대인플레이션) 데이터를 불러올 수 없습니다.")
+
+            df = df_etf.join(pd.DataFrame({'T5YIE': t5yie_s}), how='left').ffill().dropna()
+            if df.empty:
+                raise ValueError("인플레이션 나침반 병합 데이터가 비어 있습니다.")
             return df
         except Exception as e:
             if attempt < max_retries - 1:
@@ -963,48 +1231,74 @@ def load_global_market_data():
 
 
 # ==========================================
-# 10.5. 매크로 대시보드 데이터 로드 (FRED & BOK Base Rate)
+# 10.5. 매크로 대시보드 데이터 로드 (Official Public APIs & BOK Base Rate)
 # ==========================================
 @st.cache_data(ttl=21600)
 def load_macro_dashboard_data():
-    import datetime
-    import FinanceDataReader as fdr
-    import pandas as pd
-    import time
-    
-    end_date = datetime.datetime.now()
-    start_date = end_date - datetime.timedelta(days=365*10)
-    
-    tickers = {
-        'US_Base_Rate': 'FRED:DFF',
-        'US_10Y': 'FRED:DGS10',
-        'US_2Y': 'FRED:DGS2',
-        'US_Real_GDP': 'FRED:GDPC1',
-        'US_Potential_GDP': 'FRED:GDPPOT',
-        'US_Productivity': 'FRED:OPHNFB',
-        'KR_10Y': 'FRED:IRLTLT01KRM156N',
-        'USD_KRW': 'FRED:DEXKOUS'
-    }
-    
+    end_date = pd.Timestamp.now().normalize()
+    start_date = end_date - pd.Timedelta(days=365*10)
+
     data = {}
-    max_retries = 3
-    for name, ticker in tickers.items():
-        success = False
-        for attempt in range(max_retries):
-            try:
-                df = fdr.DataReader(ticker, start_date, end_date)
-                if df is not None and not df.empty:
-                    series = pd.to_numeric(df.iloc[:, 0], errors='coerce')
-                    data[name] = series.ffill().bfill()
-                    success = True
-                    break
-            except Exception:
-                pass
-            time.sleep(1)
-        if not success:
-            data[name] = pd.Series(dtype=float)
-            
-    # 한국 기준금리 (BOK Base Rate) 10개년 시계열 생성 (정확한 step function)
+
+    # 1. 미국 기준금리 (FRED API v1 옵션 -> NY Fed EFFR)
+    us_base = fetch_fred_api_series('DFF', start_date, end_date)
+    if us_base.empty:
+        us_base = fetch_nyfed_effr(start_date, end_date)
+    data['US_Base_Rate'] = us_base.ffill().bfill() if not us_base.empty else pd.Series(dtype=float)
+
+    # 2. 미국 국채 10Y / 2Y (FRED API v1 옵션 -> US Treasury Daily Yield Curve)
+    us_10y = fetch_fred_api_series('DGS10', start_date, end_date)
+    us_2y = fetch_fred_api_series('DGS2', start_date, end_date)
+    if us_10y.empty or us_2y.empty:
+        yc_df = fetch_treasury_yield_curve("daily_treasury_yield_curve")
+        if not yc_df.empty:
+            yc_sub = yc_df[yc_df.index >= start_date]
+            col_10y = next((c for c in yc_sub.columns if c.lower() == "10 yr"), None)
+            col_2y = next((c for c in yc_sub.columns if c.lower() == "2 yr"), None)
+            if us_10y.empty and col_10y:
+                us_10y = _normalize_macro_series(yc_sub[col_10y])
+            if us_2y.empty and col_2y:
+                us_2y = _normalize_macro_series(yc_sub[col_2y])
+    data['US_10Y'] = us_10y.ffill().bfill() if not us_10y.empty else pd.Series(dtype=float)
+    data['US_2Y'] = us_2y.ffill().bfill() if not us_2y.empty else pd.Series(dtype=float)
+
+    # 3. 미국 실질 GDP & 잠재 GDP (FRED API v1 옵션 -> OECD SDMX Economic Outlook)
+    us_real_gdp = fetch_fred_api_series('GDPC1', start_date, end_date)
+    us_pot_gdp = fetch_fred_api_series('GDPPOT', start_date, end_date)
+    if us_real_gdp.empty or us_pot_gdp.empty:
+        oecd_real, oecd_pot = fetch_oecd_us_gdp(start_date, end_date)
+        if us_real_gdp.empty:
+            us_real_gdp = oecd_real
+        if us_pot_gdp.empty:
+            us_pot_gdp = oecd_pot
+    data['US_Real_GDP'] = us_real_gdp.ffill().bfill() if not us_real_gdp.empty else pd.Series(dtype=float)
+    data['US_Potential_GDP'] = us_pot_gdp.ffill().bfill() if not us_pot_gdp.empty else pd.Series(dtype=float)
+
+    # 4. 미국 노동생산성 (FRED API v1 옵션 -> BLS Public API v1)
+    us_prod = fetch_fred_api_series('OPHNFB', start_date, end_date)
+    if us_prod.empty:
+        us_prod = fetch_bls_productivity(start_date, end_date)
+    data['US_Productivity'] = us_prod.ffill().bfill() if not us_prod.empty else pd.Series(dtype=float)
+
+    # 5. 원/달러 환율 (Yahoo Finance KRW=X -> FRED API v1 DEXKOUS 폴백)
+    usd_krw = pd.Series(dtype=float)
+    for attempt in range(3):
+        try:
+            krw_hist = yf.Ticker("KRW=X").history(period="10y")['Close']
+            if not krw_hist.empty:
+                usd_krw = _normalize_macro_series(krw_hist)
+                break
+        except Exception:
+            if attempt < 2:
+                time.sleep(1)
+    if usd_krw.empty:
+        usd_krw = fetch_fred_api_series('DEXKOUS', start_date, end_date)
+    data['USD_KRW'] = usd_krw.ffill().bfill() if not usd_krw.empty else pd.Series(dtype=float)
+
+    # 하위 호환성 유지 (매크로 대시보드 화면에서는 미사용)
+    data['KR_10Y'] = pd.Series(dtype=float)
+
+    # 6. 한국 기준금리 (BOK Base Rate) 10개년 시계열 생성 (정규화 인덱스 + 2026년 반영)
     bok_changes = [
         ('2015-03-12', 1.75), ('2015-06-11', 1.50), ('2016-06-09', 1.25),
         ('2017-11-30', 1.50), ('2018-11-30', 1.75), ('2019-07-18', 1.50),
@@ -1013,23 +1307,43 @@ def load_macro_dashboard_data():
         ('2022-04-14', 1.50), ('2022-05-26', 1.75), ('2022-07-13', 2.25),
         ('2022-08-25', 2.50), ('2022-10-12', 3.00), ('2022-11-24', 3.25),
         ('2023-01-13', 3.50), ('2024-10-11', 3.25), ('2024-11-28', 3.00),
-        ('2025-02-25', 2.75), ('2025-05-29', 2.50)
+        ('2025-02-25', 2.75), ('2025-05-29', 2.50),
+        ('2026-07-16', 2.75), ('2026-08-27', 3.00), ('2026-11-26', 3.25)
     ]
-    
+
     date_range = pd.date_range(start=start_date, end=end_date, freq='D')
     bok_df = pd.DataFrame(index=date_range)
-    bok_df['BOK_Base_Rate'] = 2.00 # 2015년 초 기본값
-    
+    bok_df['BOK_Base_Rate'] = 2.00  # 2015년 초 기본값
+
     bok_changes_sorted = sorted(bok_changes, key=lambda x: x[0])
     for date_str, rate in bok_changes_sorted:
         dt = pd.to_datetime(date_str)
-        if dt in bok_df.index:
-            bok_df.loc[dt:, 'BOK_Base_Rate'] = rate
-        elif dt < bok_df.index[0]:
-            bok_df['BOK_Base_Rate'] = rate
-            
+        if dt <= bok_df.index[-1]:
+            bok_df.loc[bok_df.index >= dt, 'BOK_Base_Rate'] = rate
+
+    # Optional live BOK ECOS overlay when BOK_API_KEY is configured
+    try:
+        ecos_key = st.secrets.get("BOK_API_KEY")
+        if ecos_key:
+            s_str = start_date.strftime("%Y%m%d")
+            e_str = end_date.strftime("%Y%m%d")
+            url = f"https://ecos.bok.or.kr/api/StatisticSearch/{ecos_key}/json/kr/1/5000/060Y001/D/{s_str}/{e_str}/010100000"
+            res = requests.get(url, timeout=8)
+            if res.status_code == 200:
+                rows = res.json().get('StatisticSearch', {}).get('row', [])
+                if rows:
+                    e_df = pd.DataFrame(rows)
+                    e_df['TIME'] = pd.to_datetime(e_df['TIME'], format='%Y%m%d', errors='coerce')
+                    e_df['DATA_VALUE'] = pd.to_numeric(e_df['DATA_VALUE'], errors='coerce')
+                    e_s = _normalize_macro_series(pd.Series(e_df['DATA_VALUE'].values, index=e_df['TIME']))
+                    if not e_s.empty:
+                        bok_df.loc[bok_df.index.intersection(e_s.index), 'BOK_Base_Rate'] = e_s.reindex(bok_df.index.intersection(e_s.index))
+                        bok_df['BOK_Base_Rate'] = bok_df['BOK_Base_Rate'].ffill()
+    except Exception:
+        pass
+
     data['KR_Base_Rate'] = bok_df['BOK_Base_Rate']
-    
+
     return data
 
 
@@ -2564,7 +2878,7 @@ elif page == "📊 매크로 대시보드":
         render_copy_link_button("macro", label="🔗 매크로 대시보드 직통 링크")
     st.markdown("경제의 장기 **'추세(Trend)'**와 단기 **'순환(Cycle)'**을 보여주는 경제 지표들을 분석하여 글로벌 금융 시장의 방향성을 조망합니다.")
     
-    with st.spinner("FRED 매크로 데이터를 불러오는 중..."):
+    with st.spinner("글로벌 매크로 데이터를 불러오는 중..."):
         macro_data = load_macro_dashboard_data()
         
     if macro_data:
@@ -2760,7 +3074,6 @@ elif page == "📊 매크로 대시보드":
             st.write("  - 한국 주식 시장(KOSPI)에서 외국인 수급 이탈을 자극하는 요인이 됩니다.")
             st.write("- **환율 하락 (원화 강세 / 달러 약세)**")
             st.write("  - 글로벌 위험 선호(경기 호황) 국면에서 자금이 한국 등 신흥국으로 유입될 때 하락합니다.")
-            st.write("  - 글로벌 위험 선호(경기 호황) 국면에서 자금이 한국 등 신흥국으로 유입될 때 하락합니다.")
             st.write("  - 국내 주식 비중을 늘리기 좋은 거시경제 환경을 조성합니다.")
             
         # ---------------------------------------------
@@ -2775,7 +3088,7 @@ elif page == "📊 매크로 대시보드":
             render_copy_link_button("macro", "compass", label="🔗 나침반 직통 링크")
         st.markdown(
             "데이비드 바라디(David Varadi, MBA, CFA)의 **인플레이션 나침반 모델**입니다. "
-            "미국 채권 시장의 5년 기대 인플레이션(`FRED: T5YIE`)과 S&P 500의 200일 추세를 조합하여 "
+            "미국 채권 시장의 5년 기대 인플레이션(`T5YIE`, 미 재무부 5년 기대인플레이션)과 S&P 500의 200일 추세를 조합하여 "
             "경제의 4대 거시적 국면(리플레이션, 골디락스, 스태그플레이션, 디스인플레이션)을 실시간 판독하고 최적 섹터/자산으로 동적 로테이션합니다."
         )
         
@@ -2837,7 +3150,7 @@ elif page == "📊 매크로 대시보드":
                 st.metric(
                     "5년 기대인플레이션 (T5YIE)", 
                     f"{latest_c['T5YIE']:.2f}%",
-                    delta=f"60일 전 대비: {latest_c['T5YIE'] - compass_df['T5YIE'].iloc[-61]:+.2f}%p"
+                    delta=f"60일 전 대비: {latest_c['T5YIE'] - compass_df['T5YIE'].iloc[-61]:+.2f}%p" if len(compass_df) > 61 else None
                 )
             with cp_col3:
                 st.metric(
@@ -2959,6 +3272,7 @@ elif page == "📊 매크로 대시보드":
                             x=sub_cp.index,
                             y=["매크로 국면"],
                             colorscale=colorscale,
+                            zmin=1, zmax=4,
                             showscale=False,
                             hoverinfo="x+text",
                             text=[sub_cp['Regime'].values]
@@ -2967,11 +3281,13 @@ elif page == "📊 매크로 대시보드":
                     )
                     
                     fig_main.update_layout(
-                        height=420,
-                        margin=dict(l=10, r=10, t=30, b=10),
+                        height=440,
+                        margin=dict(l=10, r=10, t=55, b=10),
                         hovermode="x unified",
-                        legend=dict(orientation="h", y=1.12)
+                        legend=dict(orientation="h", yanchor="bottom", y=1.08, xanchor="center", x=0.5)
                     )
+                    for ann in fig_main['layout']['annotations']:
+                        ann['yshift'] = 10
                     st.plotly_chart(fig_main, use_container_width=True)
                     
                     st.markdown("---")
@@ -3005,6 +3321,7 @@ elif page == "📊 매크로 대시보드":
                 "1. **추세 확인**: 생산성 그래프(우상향)를 보고 장기 투자 대상 국가의 경쟁력을 확인하세요.\n"
                 "2. **순환 분석**: 아웃풋 갭이 마이너스(-)일 때 정부/중앙은행의 부양책에 힘입어 주가가 바닥을 다질 가능성이 높으므로 분할 매수 기회로 삼으세요. 반대로 플러스(+) 영역이 깊어지면 과열을 주의해야 합니다.\n"
                 "3. **위험 관리**: 미국 장단기 금리 역전 현상이 심해진 이후 환율이 급등하는 구간이 오면 안전 자산(금, 달러 예금)의 비중을 높여 변동성에 대비하세요.")
+        st.caption("데이터 출처: NY Fed (EFFR), US Treasury (명목·실질 국채 금리 및 T5YIE), OECD (미국 실질·잠재 GDP), BLS (미국 노동생산성), Yahoo Finance (USD/KRW 및 섹터 ETF), 한국은행 (기준금리)")
     else:
         st.error("매크로 데이터를 가져올 수 없었습니다.")
 
